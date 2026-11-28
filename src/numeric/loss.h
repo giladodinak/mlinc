@@ -21,6 +21,8 @@ float cross_entropy_loss(const fArr2D yp_, const fArr2D yt_, int T, int K);
  * yp[T][K] - array of T vectors, each having K class probabilites
  * yt[T][1] - array of class indices
  * Returns the sum of cross-entropy loss value of all pairs
+ * Rows whose label is out of range (y <= 0 or y >= K) are skipped: index 0
+ * is the reserved PAD class, so padded/invalid targets are not scored.
  */
 float sparse_cross_entropy_loss(const fArr2D yp_,
                                 const fArr2D yt_, int T, int K);
@@ -71,6 +73,8 @@ void dLdy_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
  * dy - gradient of the loss
  * T  - batch size
  * K  - vectors dimension
+ * Rows whose label is out of range (y <= 0 or y >= K) are left unscored with
+ * a zero gradient row: index 0 is the reserved PAD class.
  */
 void dLdy_sparse_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
                                     const fArr2D yt_/*[T][1]*/,

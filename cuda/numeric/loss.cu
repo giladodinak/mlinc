@@ -61,8 +61,12 @@ static __global__ void sparse_cross_entropy_loss_kernel(const float* yp,
     int tid = threadIdx.x;
     float sum = 0.0f;
 
-    for (int i = tid; i < T; i += blockDim.x)
-        sum += -logf(fmaxf(yp[i * K + (int)yt[i]],1e-16f));
+    for (int i = tid; i < T; i += blockDim.x) {
+        int y = (int) yt[i];
+        if (y <= 0 || y >= K) /* index 0 reserved (PAD); out-of-range: skip */
+            continue;
+        sum += -logf(fmaxf(yp[i * K + y],1e-16f));
+    }
 
     tmp[tid] = sum;
     __syncthreads();
@@ -176,7 +180,11 @@ static __global__ void dLdy_sparse_cross_entropy_loss_kernel(const float* yp,
     if (i < n) {
         int t = i / K;
         int k = i % K;
-        dy[i] = (yp[i] - ((k == (int)yt[t]) ? 1.0f : 0.0f)) / T;
+        int y = (int) yt[t];
+        if (y <= 0 || y >= K) /* PAD / out-of-range: unscored, zero grad */
+            dy[i] = 0.0f;
+        else
+            dy[i] = (yp[i] - ((k == y) ? 1.0f : 0.0f)) / T;
     }
 }
 

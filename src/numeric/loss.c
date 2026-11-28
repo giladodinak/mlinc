@@ -36,8 +36,12 @@ float sparse_cross_entropy_loss(const fArr2D yp_,
     const ArrTK yp = (const ArrTK) yp_;
     const ArrT1 yt = (const ArrT1) yt_;
     float loss = 0.0;
-    for (int i = 0; i < T; i++)
-        loss += -log(fmax(yp[i][(int) yt[i][0]],1e-16));
+    for (int i = 0; i < T; i++) {
+        int y = (int) yt[i][0];
+        if (y <= 0 || y >= K) /* index 0 reserved (PAD); out-of-range: skip */
+            continue;
+        loss += -log(fmax(yp[i][y],1e-16));
+    }
     return loss;
 }
 
@@ -120,9 +124,17 @@ void dLdy_sparse_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
     const ArrT1 yt = (const ArrT1) yt_;
     ArrTK dy = (ArrTK) dy_;
 
-    for (int i = 0; i < T; i++)
-        for (int j = 0; j < K; j++)
-            dy[i][j] = (yp[i][j] - ((j == (int) yt[i][0]) ? 1 : 0)) / T;
+    for (int i = 0; i < T; i++) {
+        int y = (int) yt[i][0];
+        if (y <= 0 || y >= K) { /* PAD / out-of-range: unscored, zero grad */
+            for (int j = 0; j < K; j++)
+                dy[i][j] = 0;
+        }
+        else {
+            for (int j = 0; j < K; j++)
+                dy[i][j] = (yp[i][j] - ((j == y) ? 1 : 0)) / T;
+        }
+    }
 }
 
 /* Calculates the gradient of the mean square error loss with respect to 
