@@ -61,6 +61,8 @@ static const char* usage =
 "                       several are packed in one window (needs --tokens=special).\n"
 "  --shuffle-batch      Reshuffle the order of the <bos>..<eos> units within\n"
 "                       each file every epoch (needs --reset-at-bos).\n"
+"  --head=<kind>        Output head: sampled (negative sampling, default) or\n"
+"                       softmax (dense full-softmax cross-entropy).\n"
 "  --data-dir=<dir>     Location of training data (default data/news/data)\n"
 "  --valid-list=<file>  Separate validation file list. When given, the whole\n"
 "                       -i list is used for training and validation runs on\n"
@@ -72,6 +74,8 @@ static const char* usage =
 "                         --valid-list is not given (default 0.01)\n"
 "  --print-vocab        Print vocabulary and exit\n"
 "  --cores=<list>       Specify cores for openblas use (def. 0,2,4,6)\n"
+"  --answer-only        Score only tokens after the last <sep> in each\n"
+"                       <bos>..<eos> unit (needs --tokens=special).\n"
 ;
 
 /* Parse a comma-separated --tokens list into VOCAB_* feature flags.
@@ -102,14 +106,17 @@ static void shuffle_list(char** list, int cnt)
 
 /* Reshuffle, in place, the order of the <bos>..(next <bos>) units packed in
  * fw[0..n). A unit runs from one <bos> to the token before the next <bos>;
- * if first token is not <bos> do not shuffle.
+ * ignore all tokens up to the first <bos>.
  */
 static void shuffle_units(int* fw, int n, int bos_id)
 {
-    if (n <= 1 || bos_id <= 0) return;
-    if (fw[0] != bos_id) return;
+    while (n > 0 && fw[0] != bos_id) {
+        fw++;
+        n--;
+    }
+    if (n <= 1)
+        return;
 
-    /* Unit start offsets: position 0, then each <bos>. */
     int* start = allocmem(n + 1,1,int);
     int u = 0;
     start[u++] = 0;
@@ -139,6 +146,61 @@ static void shuffle_units(int* fw, int n, int bos_id)
     for (int i = 0; i < n; i++) fw[i] = scr[i];
 
     freemem(scr); freemem(order); freemem(start);
+}
+
+/* Locate the unit that starts at base (a <bos>). An example runs from its <bos>
+ * through its <eos>; any tokens between that <eos> and the next <bos> are not
+ * part of it. Sets *uend to one past the unit's last placed token (the <eos> is
+ * included; a unit with no <eos> ends at the next <bos> or end of stream), and
+ * *nextpos to where the following unit begins (the next <bos>).
+ */
+static void unit_bounds(const int* fw, int n, int base, int bos_id, int eos_id,
+                        int* uend, int* nextpos)
+{
+    int e = base + 1;
+    while (e < n && fw[e] != eos_id && fw[e] != bos_id)
+        e++;
+    if (e < n && fw[e] == eos_id) {
+        *uend = e + 1;                 /* include <eos> */
+        int p = e + 1;
+        while (p < n && fw[p] != bos_id)
+            p++;                       /* ignore tokens up to the next <bos> */
+        *nextpos = p;
+    } else {
+        *uend = e;                     /* no <eos>: up to next <bos> or end */
+        *nextpos = e;
+    }
+}
+
+/* Build an answer-only scoring mask over the packed token stream fw[0..n).
+ * mask[src] = 1 iff the target fw[src+1] is an answer token, i.e. it lies
+ * after the last <sep> of its <bos>..<eos> unit (through the unit's final
+ * token, the <eos>). Units are delimited exactly as in training.
+ */
+static void compute_answer_mask(const int* fw, int n, int bos_id, int sep_id,
+                                int eos_id, int* mask)
+{
+    for (int i = 0; i < n; i++)
+        mask[i] = 0;
+    int i = 0;
+    while (i < n && fw[i] != bos_id)
+        i++;
+    while (i < n) {
+        int uend, nextpos;
+        unit_bounds(fw,n,i,bos_id,eos_id,&uend,&nextpos);
+        int last_sep = -1;
+        for (int t = i; t < uend; t++)
+            if (fw[t] == sep_id)
+                last_sep = t;
+        if (last_sep >= 0) {
+            /* src predicts fw[src+1]; answer targets are 
+             * fw[last_sep+1 .. uend-1]
+             */
+            for (int src = last_sep; src <= uend - 2 && src <= n - 2; src++)
+                mask[src] = 1;
+        }
+        i = nextpos;
+    }
 }
 
 static LM* load_checkpoint(int argc, char** argv, char** load_file,
@@ -249,12 +311,14 @@ static void print_validation_status(long long correct, long long positions,
 void validate(LM* m, const VOCAB* vocab, char** files, int nfiles,
               const char* data_dir, int vocab_size,
               int* file_words, int max_file_words,
+              int answer_only, int sep_id, int* score_mask,
               double* out_top1, double* out_ppl)
 {
     const int BT = m->BT;
     const int seq_len = m->T;
     const int batch_size = m->B;
     const int K = m->V;
+    int eos_id = hashmap_str2inx(vocab->hmap,"<eos>",0);
 
     long long correct = 0;
     long long positions = 0;
@@ -271,8 +335,15 @@ void validate(LM* m, const VOCAB* vocab, char** files, int nfiles,
         if (fwcnt <= 1)
             continue;
 
+        if (answer_only)
+            compute_answer_mask(file_words,fwcnt,
+                                m->bos_id,sep_id,eos_id,score_mask);
+
         int stride = seq_len;
         int pos = 0;
+        if (m->bos_id > 0) /* ignore anything before the first <bos> */
+            while (pos < fwcnt && file_words[pos] != m->bos_id)
+                pos++;
         while (pos < fwcnt - 1) {
             for (int i = 0; i < BT; i++) {
                 m->ids[i] = 0;
@@ -280,31 +351,73 @@ void validate(LM* m, const VOCAB* vocab, char** files, int nfiles,
                 ((fVec) m->labels)[i] = 0.0;
             }
             int filled = 0;
-            for (int b = 0; b < batch_size; b++) {
-                int base = pos + b * stride;
-                if (base >= fwcnt - 1) break;
-                for (int t = 0; t < seq_len; t++) {
-                    int src = base + t;
-                    if (src >= fwcnt - 1)
+            if (m->bos_id > 0) {
+                /* Pack whole <bos>..<eos> units, as in training, so a unit's
+                 * context is never split across windows. */
+                for (int b = 0; b < batch_size; b++) {
+                    int used = 0;
+                    while (pos < fwcnt) {
+                        int base = pos;
+                        int uend, nextpos;
+                        unit_bounds(file_words,fwcnt,base,m->bos_id,
+                                    eos_id,&uend,&nextpos);
+                        int ulen = uend - base;
+                        if (ulen > seq_len) {
+                            pos = nextpos;
+                            continue;
+                        }
+                        if (used + ulen > seq_len)
+                            break;
+                        for (int k = 0; k < ulen; k++) {
+                            int src = base + k;
+                            if (file_words[src] <= 0)
+                                continue;
+                            int row = b * seq_len + used + k;
+                            m->ids[row] = file_words[src];
+                            m->pad_mask[row] = 1;
+                            if (src + 1 < uend)
+                                if (!answer_only || score_mask[src])
+                                    ((fVec) m->labels)[row] =
+                                                   (float) file_words[src + 1];
+                            filled++;
+                        }
+                        used += ulen;
+                        pos = nextpos;
+                    }
+                    if (used == 0)
                         break;
-                    int row = b * seq_len + t;
-                    if (file_words[src] > 0) {
-                        m->ids[row] = file_words[src];
-                        m->pad_mask[row] = 1;
-                        ((fVec) m->labels)[row] = (float) file_words[src + 1];
-                        filled++;
+                }
+            } else {
+                for (int b = 0; b < batch_size; b++) {
+                    int base = pos + b * stride;
+                    if (base >= fwcnt - 1)
+                        break;
+                    for (int t = 0; t < seq_len; t++) {
+                        int src = base + t;
+                        if (src >= fwcnt - 1)
+                            break;
+                        int row = b * seq_len + t;
+                        if (file_words[src] > 0) {
+                            m->ids[row] = file_words[src];
+                            m->pad_mask[row] = 1;
+                            if (!answer_only || score_mask[src])
+                                ((fVec) m->labels)[row] =
+                                               (float) file_words[src + 1];
+                            filled++;
+                        }
                     }
                 }
             }
             if (filled == 0)
                 break;
-            pos += batch_size * stride;
+            if (m->bos_id <= 0)
+                pos += batch_size * stride;
 
             fArr2D hhead = lm_forward(m,0);
 
             /* Full-vocabulary NLL and top-1 hits, reduced by the head */
             int hits = 0;
-            nll += smsftmax_eval(m->head,hhead,m->labels,BT,&hits);
+            nll += lm_head_eval(m,hhead,m->labels,BT,&hits);
             correct += hits;
 
             const float* labels = (const float*) m->labels;
@@ -388,6 +501,8 @@ int main(int argc, char** argv)
     int   tok_feat_flags = 0; /* VOCAB_SPECIAL|VOCAB_NUM|VOCAB_UNK from --tokens */
     int   reset_at_bos   = 0; /* 1 -> intra-document attention masking */
     int   shuffle_batch  = 0; /* 1 -> reshuffle packed units within a file   */
+    char  head_type      = 's'; /* output head: (s)ampled or (d)ense softmax */
+    int   answer_only    = 0; /* 1 -> score only tokens after the last <sep> */
     char* blas_cores     = "0,2,4,6";
 
     const int max_vocab  =    10000000; /* Can be represented in a float */
@@ -438,6 +553,8 @@ int main(int argc, char** argv)
                 else if (!strncmp(optarg,"tokens=",7))           { if (m == NULL) tok_feat_flags = parse_token_feats(optarg + 7); }
                 else if (!strncmp(optarg,"reset-at-bos",12))     reset_at_bos = 1;
                 else if (!strncmp(optarg,"shuffle-batch",13))    shuffle_batch = 1;
+                else if (!strncmp(optarg,"answer-only",11))      answer_only = 1;
+                else if (!strncmp(optarg,"head=",5))             { if (m == NULL) head_type = (!strcmp(optarg + 5,"softmax")) ? 'd' : 's'; }
                 else if (!strncmp(optarg,"data-dir=",9))         data_dir = optarg + 9;
                 else if (!strncmp(optarg,"valid-dir=",10))       valid_dir = optarg + 10;
                 else if (!strncmp(optarg,"valid-list=",11))      valid_file = optarg + 11;
@@ -581,8 +698,8 @@ int main(int argc, char** argv)
         }
 
         m = lm_create(vocab_size,model_dim,heads,seq_len,batch_size,
-                      layers,ffn_dim,neg_samples,dropout,optimizer);
-        smsftmax_set_dist(m->head,vocab->dist,vocab->dist_size);
+                      layers,ffn_dim,neg_samples,dropout,optimizer,head_type);
+        lm_head_set_dist(m,vocab->dist,vocab->dist_size);
 
         st.optimizer    = optimizer;
         st.lr_decay     = lr_decay;
@@ -595,18 +712,19 @@ int main(int argc, char** argv)
      * keeps it even without the flag; the command-line --reset-at-bos can also
      * turn it on. The <bos> id is derived from the vocabulary each run.
      */
+    int bos_id = hashmap_str2inx(vocab->hmap,"<bos>",0);
+    int sep_id = hashmap_str2inx(vocab->hmap,"<sep>",0);
+    int eos_id = hashmap_str2inx(vocab->hmap,"<eos>",0);
     int use_reset = reset_at_bos || (load_file != NULL && st.reset_at_bos);
     if (use_reset) {
-        int bos = hashmap_str2inx(vocab->hmap,"<bos>",0);
-        if (bos > 0) {
-            m->bos_id = bos;
-            printf("Attention does not cross <bos> (%d) within a window\n",bos);
-        } else
-            m->bos_id = 0;
-        fflush(stdout);
-    } else {
+        if (bos_id <= 0 || eos_id <= 0) {
+            fprintf(stderr,"lmtrain: Reset-at-bos specified, but <bos> and/or <eos> not present in vocab.\n");
+            return -1;
+        }
+        m->bos_id = bos_id;
+        printf("Attention confined within <bos>...<eos>\n");
+    } else
         m->bos_id = 0;
-    }
     st.reset_at_bos = (m->bos_id > 0); /* persisted with every checkpoint */
 
     /* Shuffle-batch: reorder the packed <bos>..<eos> units within each file
@@ -616,16 +734,25 @@ int main(int argc, char** argv)
      * gated on m->bos_id > 0 and ignored otherwise.
      */
     int use_shuffle = shuffle_batch || (load_file != NULL && st.shuffle_batch);
-    if (use_shuffle && m->bos_id <= 0) {
-        fprintf(stderr,"lmtrain: shuffle-batch ignored: needs reset-at-bos\n");
-        use_shuffle = 0;
-    }
-    if (use_shuffle)
+    if (use_shuffle) {
+        if (m->bos_id <= 0) {
+            fprintf(stderr,"lmtrain: shuffle-batch needs reset-at-bos\n");
+            return -1;
+        }
         printf("Packed units are reshuffled within each file every epoch\n");
-    st.shuffle_batch = use_shuffle ? 1 : 0; /* persisted with every checkpoint */
-    fflush(stdout);
+    }
+    st.shuffle_batch = use_shuffle ? 1 : 0;
+
+    if (answer_only) {
+        if (m->bos_id <= 0 || sep_id <= 0) {
+            fprintf(stderr,"lmtrain: Answer-only one or more of <bos>,<sep>,<eos> not in vocab\n");
+            return -1;
+        }
+        printf("Scoring answer tokens only (after the last <sep>)\n");
+    }
 
     int* file_words = allocmem(1,max_file_words,int);
+    int* score_mask = allocmem(1,max_file_words,int);
     const int BT = m->BT;
 
     char prompt_buf[256];
@@ -649,6 +776,33 @@ int main(int argc, char** argv)
         printf("Training\n");
     printf("\n\n");
     fflush(stdout);
+
+    /* Count units too long to fit a window; they are skipped during training.
+     * Unit lengths do not change between epochs, so report the count once.
+     */
+    if (m->bos_id > 0) {
+        int too_long = 0;
+        for (int fi = 0; fi < num_train; fi++) {
+            int fwcnt = process_text_file(file_list[fi],data_dir,
+                                          vocab->hmap,0,vocab_size,NULL,
+                                          file_words,max_file_words,
+                                          255,vocab->token_flags);
+            int p = 0;
+            while (p < fwcnt && file_words[p] != m->bos_id)
+                p++; /* ignore anything before the first <bos> */
+            while (p < fwcnt) {
+                int uend, nextp;
+                unit_bounds(file_words,fwcnt,p,m->bos_id,eos_id,&uend,&nextp);
+                if (uend - p > seq_len)
+                    too_long++;
+                p = nextp;
+            }
+        }
+        if (too_long > 0)
+            printf("Skipping %d example(s) longer than T=%d tokens\n",too_long,seq_len);
+        fflush(stdout);
+    }
+
     double start_time = current_time();
 
     int epoch;
@@ -679,12 +833,22 @@ int main(int argc, char** argv)
             if (use_shuffle && m->bos_id > 0)
                 shuffle_units(file_words,fwcnt,m->bos_id);
 
-            /* Slide over the token stream in windows of T, B windows/batch.
-             * Each batch fills ids[BT], labels[BT] (next token), pad_mask[BT].
-             * Windows advance by T so every token is a target once per epoch.
+            if (answer_only)
+                compute_answer_mask(file_words,fwcnt,m->bos_id,sep_id,
+                                    eos_id,score_mask);
+
+            /* Fill each batch with next-token training targets.
+             *
+             * With reset-at-bos (bos_id set) every packed <bos>..<eos> unit is
+             * an independent example, so each row is filled by packing WHOLE
+             * units; a unit longer than seq_len cannot fit and is skipped.
+             * Without reset-at-bos (plain LM) a sliding window of stride T is used.
              */
             int stride = seq_len;
             int pos = 0;
+            if (m->bos_id > 0) /* ignore anything before the first <bos> */
+                while (pos < fwcnt && file_words[pos] != m->bos_id)
+                    pos++;
             while (pos < fwcnt - 1) {
                 for (int i = 0; i < BT; i++) {
                     m->ids[i] = 0;
@@ -692,43 +856,100 @@ int main(int argc, char** argv)
                     ((float*) m->labels)[i] = 0.0;
                 }
                 int filled = 0;
-                for (int b = 0; b < batch_size; b++) {
-                    int base = pos + b * stride;
-                    if (base >= fwcnt - 1) break;
-                    for (int t = 0; t < seq_len; t++) {
-                        int src = base + t;
-                        if (src >= fwcnt - 1)
-                            break; /* Need src+1 target */
-                        int row = b * seq_len + t;
-                        /* Skip OOV source positions and count only valid
-                         * training targets. No <unk> token exists; OOV
-                         * is represented as PAD.
-                         */
-                        if (file_words[src] > 0) {
-                            m->ids[row] = file_words[src];
-                            m->pad_mask[row] = 1;
-                            ((float*) m->labels)[row] = (float) file_words[src+1];
-                            filled++;
+                int scored = 0;
+                if (m->bos_id > 0) {
+                    /* Pack whole <bos>..<eos> units into each row. */
+                    for (int b = 0; b < batch_size; b++) {
+                        int used = 0;
+                        while (pos < fwcnt) {
+                            int base = pos;
+                            int uend, nextpos;
+                            unit_bounds(file_words,fwcnt,base,m->bos_id,
+                                        eos_id,&uend,&nextpos);
+                            int ulen = uend - base;
+                            if (ulen > seq_len) { /* too long to ever fit */
+                                pos = nextpos;
+                                continue;
+                            }
+                            if (used + ulen > seq_len) /* no room: next row */
+                                break;
+                            for (int k = 0; k < ulen; k++) {
+                                int src = base + k;
+                                if (file_words[src] <= 0)
+                                    continue;
+                                int row = b * seq_len + used + k;
+                                m->ids[row] = file_words[src];
+                                m->pad_mask[row] = 1;
+                                /* Target only within the same unit: do not
+                                 * predict the next unit's <bos> after <eos>.
+                                 */
+                                if (src + 1 < uend) {
+                                    if (!answer_only || score_mask[src]) {
+                                        int target = file_words[src + 1];
+                                        if (target > 0 && target < vocab_size) {
+                                            ((float*) m->labels)[row] =
+                                                             (float) target;
+                                            scored++;
+                                        }
+                                    }
+                                }
+                                filled++;
+                            }
+                            used += ulen;
+                            pos = nextpos;
+                        }
+                        if (used == 0) /* no more units to place */
+                            break;
+                    }
+                } else {
+                    /* Plain LM: sliding window of stride T. */
+                    for (int b = 0; b < batch_size; b++) {
+                        int base = pos + b * stride;
+                        if (base >= fwcnt - 1) break;
+                        for (int t = 0; t < seq_len; t++) {
+                            int src = base + t;
+                            if (src >= fwcnt - 1)
+                                break; /* Need src+1 target */
+                            int row = b * seq_len + t;
+                            /* Skip OOV source positions and count only valid
+                             * training targets. No <unk> token exists; OOV
+                             * is represented as PAD.
+                             */
+                            if (file_words[src] > 0) {
+                                m->ids[row] = file_words[src];
+                                m->pad_mask[row] = 1;
+                                if (!answer_only || score_mask[src]) {
+                                    int target = file_words[src + 1];
+                                    if (target > 0 && target < vocab_size) {
+                                        ((float*) m->labels)[row] =
+                                                             (float) target;
+                                        scored++;
+                                    }
+                                }
+                                filled++;
+                            }
                         }
                     }
                 }
                 if (filled == 0)
                     break;
-                pos += batch_size * stride;
+                if (m->bos_id <= 0)
+                    pos += batch_size * stride;
+                if (scored == 0)
+                    continue; /* Do not update weights if no valid targets */
 
                 fArr2D hhead = lm_forward(m,1);
 
                 /* Loss + dh into m->dtop, sparse gWo into gHead[0]. */
                 int correct = 0;
-                float loss = smsftmax_loss(m->head,hhead,m->labels,
-                                           m->gHead[0],m->dtop,BT,&correct);
+                float loss = lm_head_loss(m,hhead,m->labels,BT,&correct);
 
                 lm_backward(m);
 
                 update_cnt++;
                 lm_update(m,optimizer,learning_rate,weight_decay,update_cnt);
 
-                ep_loss += loss; ep_positions += filled; ep_correct += correct;
+                ep_loss += loss; ep_positions += scored; ep_correct += correct;
 
                 if (current_time() - last_report >= 0.1) {
                     last_report = current_time();
@@ -747,7 +968,8 @@ int main(int argc, char** argv)
             fflush(stdout);
             double val_top1 = 0.0, val_ppl = 0.0;
             validate(m,vocab,valid_list,num_valid,valid_data_dir,vocab_size,
-                     file_words,max_file_words,&val_top1,&val_ppl);
+                     file_words,max_file_words,answer_only,sep_id,score_mask,
+                     &val_top1,&val_ppl);
         }
 
         /* Per-epoch preview: continue the fixed --prompt. */
@@ -802,6 +1024,7 @@ int main(int argc, char** argv)
     lm_free(m);
     vocab_free(vocab);
     freemem(file_words);
+    freemem(score_mask);
     free_text_file_list(file_list,num_files);
     if (valid_own != NULL)
         free_text_file_list(valid_own,num_valid);
