@@ -17,6 +17,7 @@
 #include "transformer.h"
 #include "smsftmax.h"
 #include "layer.h"
+#include "loss.h"
 #include "lm.h"
 
 
@@ -27,12 +28,13 @@ typedef struct lmstat_s {
 
 LM* lm_create(int vocab, int model_dim, int heads, int seq_len,
               int batch, int layers, int ffn_dim, int n_neg,
-              float dropout, char optimizer)
+              float dropout, char optimizer, char head_type)
 {
     LM* m = allocmem(1,1,LM);
     m->V = vocab; m->E = model_dim; m->T = seq_len; m->B = batch;
     m->N = layers; m->BT = batch * seq_len; m->n_neg = n_neg;
     m->bos_id = 0; /* reset-at-bos disabled unless set by the caller */
+    m->head_type = (head_type == 'd') ? 'd' : 's';
 
     /* Embedding: owns its weights (untied), training mode. */
     m->emb = lmemb_create(model_dim,seq_len,/*padinx=*/0);
@@ -56,11 +58,23 @@ LM* lm_create(int vocab, int model_dim, int heads, int seq_len,
         layer_alloc_opt_state(&m->tr[i],optimizer);
     }
 
-    /* Output layer */
-    m->head = smsftmax_create(vocab,n_neg);
-    smsftmax_init(m->head,model_dim,m->BT);
-    m->gHead = allocmem(1,1,fArr2D*);
-    m->gHead[0] = nnallocmem(vocab,model_dim,float);
+    /* Output head: sampled-softmax ('s') or dense full-softmax ('d') */
+    if (m->head_type == 'd') {
+        DENSE* d = dense_create(vocab,"Softmax",1);
+        dense_init(d,model_dim,m->BT,1);
+        m->hlayer.type = 'd';
+        m->hlayer.dense = d;
+        layer_alloc_opt_state(&m->hlayer,optimizer);
+        m->dhead_dy = nnallocmem(m->BT,vocab,float);
+        m->head = NULL;
+        m->gHead = NULL;
+    }
+    else {
+        m->head = smsftmax_create(vocab,n_neg);
+        smsftmax_init(m->head,model_dim,m->BT);
+        m->gHead = allocmem(1,1,fArr2D*);
+        m->gHead[0] = nnallocmem(vocab,model_dim,float);
+    }
 
     m->acts = allocmem(layers + 1,1,fArr2D*);
     for (int i = 0; i <= layers; i++)
@@ -93,9 +107,15 @@ void lm_free(LM* m)
         layer_free_opt_state(&m->tr[i]);
     }
     freemem(m->tr);
-    smsftmax_free(m->head);
-    nnfreemem(m->gHead[0]);
-    freemem(m->gHead);
+    if (m->head_type == 'd') {
+        layer_free(&m->hlayer);
+        nnfreemem(m->dhead_dy);
+    }
+    else {
+        smsftmax_free(m->head);
+        nnfreemem(m->gHead[0]);
+        freemem(m->gHead);
+    }
     for (int i = 0; i <= m->N; i++)
         nnfreemem(m->acts[i]);
     freemem(m->acts);
@@ -175,11 +195,112 @@ void lm_update(LM* m, char optimizer, float lr, float wd, int update_cnt)
     for (int i = 0; i < m->N; i++)
         layer_update(&m->tr[i],optimizer,lr,wd,update_cnt);
 
-    /* Head: sparse SGD over touched rows (its own scheme). */
-    smsftmax_update(m->head,m->gHead[0],lr,wd);
+    /* Head: the dense head updates through the LAYER machinery; the sampled
+     * head uses its own sparse SGD over the rows touched by the last loss.
+     */
+    if (m->head_type == 'd')
+        layer_update(&m->hlayer,optimizer,lr,wd,update_cnt);
+    else
+        smsftmax_update(m->head,m->gHead[0],lr,wd);
 
     /* Embedding: sparse row update. Weight decay omitted. */
     lmemb_update(m->emb,lr);
+}
+
+/* Output-head dispatch (see lm.h). Dispatches on m->head_type so the trainers
+ * and lm_generate stay head-agnostic. Style mirrors layer.c's per-type switch.
+ */
+float lm_head_loss(LM* m, const fArr2D h, const fArr2D labels,
+                   int cnt, int* correct)
+{
+    if (m->head_type != 'd')
+        return smsftmax_loss(m->head,h,labels,m->gHead[0],m->dtop,cnt,correct);
+
+    /* Dense full-softmax + cross-entropy. dense_forward applies softmax
+     * (activation 'S'), so p is the probability distribution. The combined
+     * softmax/cross-entropy gradient and the loss come from loss.h, which skip
+     * PAD/out-of-range targets (zero gradient row, unscored), matching
+     * smsftmax_loss. The library gradient is divided by cnt, so it is scaled
+     * back by cnt to match the sampled head's unnormalized per-row gradient.
+     */
+    int V = m->V;
+    typedef float (*ArrV)[V];
+    ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
+    const float* lab = (const float*) labels;
+
+    dLdy_sparse_cross_entropy_loss((fArr2D) p,labels,m->dhead_dy,cnt,V);
+    float loss = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
+
+    float* dyf = (float*) m->dhead_dy;        /* undo the 1/cnt scaling */
+    for (int i = 0; i < cnt * V; i++)
+        dyf[i] *= (float) cnt;
+
+    if (correct != NULL) {
+        for (int t = 0; t < cnt; t++) {
+            int y = (int) lab[t];
+            if (y <= 0 || y >= V)             /* unscored PAD / OOV row */
+                continue;
+            int arg = 1; /* argmax over real words (skip PAD at index 0) */
+            for (int k = 2; k < V; k++)
+                if (p[t][k] > p[t][arg])
+                    arg = k;
+            if (arg == y)
+                (*correct)++;
+        }
+    }
+    dense_backward(m->hlayer.dense,m->dhead_dy,h,m->dtop,cnt,m->N);
+    return loss;
+}
+
+float lm_head_eval(LM* m, const fArr2D h, const fArr2D labels,
+                   int cnt, int* correct)
+{
+    if (m->head_type != 'd')
+        return smsftmax_eval(m->head,h,labels,cnt,correct);
+
+    int V = m->V;
+    typedef float (*ArrV)[V];
+    ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
+    const float* lab = (const float*) labels;
+    float nll = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
+    if (correct != NULL) {
+        for (int t = 0; t < cnt; t++) {
+            int y = (int) lab[t];
+            if (y <= 0 || y >= V)
+                continue;
+            int arg = 1;
+            for (int k = 2; k < V; k++)
+                if (p[t][k] > p[t][arg])
+                    arg = k;
+            if (arg == y)
+                (*correct)++;
+        }
+    }
+    return nll;
+}
+
+void lm_head_logits(LM* m, const fArr2D h, fArr2D logits, int cnt)
+{
+    if (m->head_type != 'd') {
+        smsftmax_logits(m->head,h,logits,cnt);
+        return;
+    }
+    /* The dense head outputs probabilities; return log-probabilities so the
+     * caller's log-softmax leaves them unchanged (logsumexp of log-probs ~ 0).
+     */
+    int V = m->V;
+    typedef float (*ArrV)[V];
+    ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
+    ArrV z = (ArrV) logits;
+    for (int t = 0; t < cnt; t++)
+        for (int k = 0; k < V; k++)
+            z[t][k] = logf((p[t][k] > 1e-30f) ? p[t][k] : 1e-30f);
+}
+
+void lm_head_set_dist(LM* m, int* dist_table, int dist_table_size)
+{
+    if (m->head_type != 'd')
+        smsftmax_set_dist(m->head,dist_table,dist_table_size);
 }
 
 /* Enables or disables single-token cached decoding.
@@ -362,7 +483,7 @@ int lm_generate(LM* m, HASHMAP* hmap,
          * h_t already encodes the prompt (and tokens generated so far) via
          * attention, so these logits ARE the prompt's effect on the next token
          */
-        smsftmax_logits(m->head,(fArr2D) H,(fArr2D) logits,1);
+        lm_head_logits(m,(fArr2D) H,(fArr2D) logits,1);
 
         /* Mask special tokens that are never generated */
         for (int k = 1; k < K; k++)

@@ -23,6 +23,8 @@
 #include "lmembio.h"
 #include "smsftmax.h"
 #include "smsftmaxio.h"
+#include "dense.h"
+#include "denseio.h"
 #include "transformer.h"
 #include "layer.h"
 #include "model.h"
@@ -116,12 +118,13 @@ int write_lm(const LM* m, int final, const VOCAB* vocab,
                          "optimizer '%c' weight_decay %.6g learning_rate %.6g "
                          "lr_decay %.6g num_epochs %d epoch %d update_cnt %d "
                          "lrng_seed %d sample_frac %.6g final %d "
-                         "reset_at_bos %d shuffle_batch %d\n",
+                         "reset_at_bos %d shuffle_batch %d head '%c'\n",
                       m->V,m->E,m->T,m->B,m->N,m->n_neg,
                       st->optimizer,st->weight_decay,st->learning_rate,
                       st->lr_decay,st->num_epochs,st->epoch,st->update_cnt,
                       st->lrng_seed,st->sample_frac,final,
-                      st->reset_at_bos,st->shuffle_batch);
+                      st->reset_at_bos,st->shuffle_batch,
+                      (m->head_type == 'd') ? 'd' : 's');
     if (cnt <= 0 || cnt == EOF) {
         fprintf(stderr,"In write_lm: failed to write the header\n");
         return 0;
@@ -143,7 +146,10 @@ int write_lm(const LM* m, int final, const VOCAB* vocab,
     if (!write_lm_stack(m,final,st,fp))
         return 0;
 
-    if (!write_smsftmax(m->head,fp)) {
+    int head_ok = (m->head_type == 'd')
+                ? write_dense(m->hlayer.dense,final,fp)
+                : write_smsftmax(m->head,fp);
+    if (!head_ok) {
         fprintf(stderr,"In write_lm: failed to write the head\n");
         return 0;
     }
@@ -162,16 +168,17 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
     float weight_decay, learning_rate, lr_decay, sample_frac;
     int reset_at_bos  = 0;
     int shuffle_batch = 0;
+    char head_char;
     int cnt = fscanf(fp," LM V %d E %d T %d B %d N %d n_neg %d "
                         "optimizer '%c' weight_decay %g learning_rate %g "
                         "lr_decay %g num_epochs %d epoch %d update_cnt %d "
                         "lrng_seed %d sample_frac %g final %d "
-                        "reset_at_bos %d shuffle_batch %d\n",
+                        "reset_at_bos %d shuffle_batch %d head '%c'\n",
                      &V,&E,&T,&B,&N,&n_neg,&optimizer,&weight_decay,
                      &learning_rate,&lr_decay,&num_epochs,&epoch,
                      &update_cnt,&lrng_seed,&sample_frac,&final,
-                     &reset_at_bos,&shuffle_batch);
-    if (cnt < 18 || cnt == EOF) {
+                     &reset_at_bos,&shuffle_batch,&head_char);
+    if (cnt < 19 || cnt == EOF) {
         fprintf(stderr,"In read_lm: failed to read the header\n");
         return NULL;
     }
@@ -204,8 +211,15 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
         return NULL;
     }
 
-    SMSFTMAX* head = read_smsftmax(fp);
-    if (head == NULL) {
+    char head_type = (head_char == 'd') ? 'd' : 's';
+    SMSFTMAX* head  = NULL;
+    DENSE*    dhead = NULL;
+    if (head_type == 'd')
+        dhead = read_dense(fp);
+    else
+        head = read_smsftmax(fp);
+    if ((head_type == 'd' && dhead == NULL) ||
+        (head_type != 'd' && head == NULL)) {
         fprintf(stderr,"In read_lm: failed to read the head\n");
         /* free harvested transformer layers */
         for (int i = 0; i < Nread; i++)
@@ -222,10 +236,24 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
     LM* m = allocmem(1,1,LM);
     m->V = V; m->E = E; m->T = T; m->B = B; m->N = N;
     m->BT = B * T; m->n_neg = n_neg;
-    m->emb = emb; m->tr = tr; m->head = head;
+    m->head_type = head_type;
+    m->emb = emb;
+    m->tr = tr;
 
-    m->gHead = allocmem(1,1,fArr2D*);
-    m->gHead[0] = nnallocmem(V,E,float);
+    /* Attach the output head read above (mirrors lm_create). */
+    if (head_type == 'd') {
+        m->hlayer.type = 'd';
+        m->hlayer.dense = dhead;
+        layer_alloc_opt_state(&m->hlayer,optimizer);
+        m->dhead_dy = nnallocmem(m->BT,V,float);
+        m->head = NULL;
+        m->gHead = NULL;
+    }
+    else {
+        m->head = head;
+        m->gHead = allocmem(1,1,fArr2D*);
+        m->gHead[0] = nnallocmem(V,E,float);
+    }
 
     m->acts = allocmem(N + 1,1,fArr2D*);
     for (int i = 0; i <= N; i++)
@@ -260,8 +288,8 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
         transformer_set_seg_mask(m->tr[i].transformer,ds->nn_seg_mask);
     }
 
-    /* Re-attach the sampling table to the output */
-    if (vocab->dist != NULL)
+    /* Re-attach the sampling table to the sampled-softmax output head. */
+    if (head_type == 's' && vocab->dist != NULL)
         smsftmax_set_dist(head,vocab->dist,vocab->dist_size);
 
     *pvocab = vocab;
