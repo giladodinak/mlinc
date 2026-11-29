@@ -11,38 +11,11 @@
 #include "float.h"
 #include "arraytypes.h"
 #include "array.h"
+#include "random.h"
 #include "activation.h"
 #include "dense.h"
 
 #define THDCNT 256
-
-static __device__ unsigned int dense_hash(unsigned int x)
-{
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-
-static __global__ void dense_init_weights_kernel(float* w, int n, float scale)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-
-    if (i < n) {
-        unsigned int h1 = dense_hash((unsigned int)i + 0x9e3779b9u);
-        unsigned int h2 = dense_hash((unsigned int)i + 0x243f6a88u);
-
-        float u1 = ((float)h1 + 1.0f) / 4294967296.0f;
-        float u2 = ((float)h2 + 1.0f) / 4294967296.0f;
-
-        float z = sqrtf(-2.0f * logf(u1)) *
-                  cosf(6.2831853071795864769f * u2);
-
-        w[i] = z * scale;
-    }
-}
 
 static __global__ void add_bias_kernel(float* h,
                                        const float* b,
@@ -112,10 +85,12 @@ extern "C" void dense_init(DENSE* l, int input_dim, int batch_size, int training
         l->b = (fVec)cuallocmem(1,l->S,float);
 
     int n = l->D * l->S;
-    float scale = sqrtf(2.0f / (l->D + l->S));
-    int blocks = (n + THDCNT - 1) / THDCNT;
-    dense_init_weights_kernel<<<blocks,THDCNT,0,cuda_stream()>>>(
-                                                     (float*)l->Wx,n,scale);
+    float scale = sqrt(2.0 / (l->D + l->S));
+    float* w = (float*) allocmem(l->D,l->S,float);
+    for (int i = 0; i < n; i++)
+        w[i] = nrand(0.0,scale);
+    cufltcpy(l->Wx,w,n);
+    freemem(w);
     if (l->training) {
         l->gWx = (fArr2D)cuallocmem(l->D,l->S,float);
         if (l->use_bias)
