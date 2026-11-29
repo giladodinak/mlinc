@@ -45,6 +45,30 @@ float sparse_cross_entropy_loss(const fArr2D yp_,
     return loss;
 }
 
+/* Counts correct top-1 predictions for sparse class labels.
+ * p[cnt][V] - predicted class probabilities
+ * labels[cnt] - true class indices
+ * Skips invalid labels and excludes class 0 (PAD) from prediction.
+ * Returns the number of correct predictions.
+ */
+int sparse_categorical_accuracy(int cnt, int V,
+                                const float* p, const float* labels)
+{
+    int correct = 0;
+    for (int t = 0; t < cnt; t++) {
+        int y = (int) labels[t];
+        if (y <= 0 || y >= V)
+            continue;
+        int arg = 1;
+        for (int k = 2; k < V; k++)
+            if (p[t * V + k] > p[t * V + arg])
+                arg = k;
+        if (arg == y)
+            correct++;
+    }
+    return correct;
+}
+
 /* Calculates mean square error for a batch of prediction vectors
  * and correspoding true vectors.
  * y_batch[M][N] - array of M predicted vectors, each having N elements

@@ -220,34 +220,18 @@ float lm_head_loss(LM* m, const fArr2D h, const fArr2D labels,
      * (activation 'S'), so p is the probability distribution. The combined
      * softmax/cross-entropy gradient and the loss come from loss.h, which skip
      * PAD/out-of-range targets (zero gradient row, unscored), matching
-     * smsftmax_loss. The library gradient is divided by cnt, so it is scaled
-     * back by cnt to match the sampled head's unnormalized per-row gradient.
+     * smsftmax_loss. Use unnormalized gradients to match the sampled head.
      */
     int V = m->V;
     typedef float (*ArrV)[V];
     ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
-    const float* lab = (const float*) labels;
 
-    dLdy_sparse_cross_entropy_loss((fArr2D) p,labels,m->dhead_dy,cnt,V);
+    dLdy_sparse_cross_entropy_loss((fArr2D) p,labels,m->dhead_dy,cnt,V,1.0f);
     float loss = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
 
-    float* dyf = (float*) m->dhead_dy;        /* undo the 1/cnt scaling */
-    for (int i = 0; i < cnt * V; i++)
-        dyf[i] *= (float) cnt;
-
-    if (correct != NULL) {
-        for (int t = 0; t < cnt; t++) {
-            int y = (int) lab[t];
-            if (y <= 0 || y >= V)             /* unscored PAD / OOV row */
-                continue;
-            int arg = 1; /* argmax over real words (skip PAD at index 0) */
-            for (int k = 2; k < V; k++)
-                if (p[t][k] > p[t][arg])
-                    arg = k;
-            if (arg == y)
-                (*correct)++;
-        }
-    }
+    if (correct != NULL)
+        *correct += sparse_categorical_accuracy(cnt,V,(const float*) p,
+                                                (const float*) labels);
     dense_backward(m->hlayer.dense,m->dhead_dy,h,m->dtop,cnt,m->N);
     return loss;
 }
@@ -261,21 +245,10 @@ float lm_head_eval(LM* m, const fArr2D h, const fArr2D labels,
     int V = m->V;
     typedef float (*ArrV)[V];
     ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
-    const float* lab = (const float*) labels;
     float nll = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
-    if (correct != NULL) {
-        for (int t = 0; t < cnt; t++) {
-            int y = (int) lab[t];
-            if (y <= 0 || y >= V)
-                continue;
-            int arg = 1;
-            for (int k = 2; k < V; k++)
-                if (p[t][k] > p[t][arg])
-                    arg = k;
-            if (arg == y)
-                (*correct)++;
-        }
-    }
+    if (correct != NULL)
+        *correct += sparse_categorical_accuracy(cnt,V,(const float*) p,
+                                                (const float*) labels);
     return nll;
 }
 

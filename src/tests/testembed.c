@@ -566,7 +566,8 @@ int run_demo(void)
         loss += sparse_cross_entropy_loss(yp[1],labels,cxt_cnt,vocab_size);
 
         /* Backward pass */
-        dLdy_sparse_cross_entropy_loss(yp[1],labels,dy[1],cxt_cnt,vocab_size);
+        dLdy_sparse_cross_entropy_loss(yp[1],labels,dy[1],
+                                       cxt_cnt,vocab_size,1.0f / cxt_cnt);
         dense_backward(dense,dy[1],yp[0],dy[0],cxt_cnt,1);
         embedding_backward(embedding,dy[0],contexts,gWx,NULL,NULL,0);
 

@@ -99,6 +99,63 @@ extern "C" float sparse_cross_entropy_loss(const fArr2D yp_,
 }
 
 
+static __global__ void sparse_categorical_accuracy_kernel(int cnt, int V,
+                                                           const float* p,
+                                                           const float* labels,
+                                                           int* correct)
+{
+    __shared__ int tmp[THDCNT];
+    int tid = threadIdx.x;
+    int sum = 0;
+
+    for (int t = tid; t < cnt; t += blockDim.x) {
+        int y = (int) labels[t];
+        if (y <= 0 || y >= V)
+            continue;
+        int arg = 1;
+        for (int k = 2; k < V; k++)
+            if (p[t * V + k] > p[t * V + arg])
+                arg = k;
+        if (arg == y)
+            sum++;
+    }
+
+    tmp[tid] = sum;
+    __syncthreads();
+
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s)
+            tmp[tid] += tmp[tid + s];
+        __syncthreads();
+    }
+
+    if (tid == 0)
+        *correct = tmp[0];
+}
+
+/* Counts correct top-1 predictions for sparse class labels.
+ * p[cnt][V] - predicted class probabilities
+ * labels[cnt] - true class indices
+ * Skips invalid labels and excludes class 0 (PAD) from prediction.
+ * Returns the number of correct predictions.
+ */
+extern "C" int sparse_categorical_accuracy(int cnt, int V,
+                                const float* p, const float* labels)
+{
+    int* dcorrect;
+    int correct;
+
+    cudaMalloc(&dcorrect,sizeof(int));
+    sparse_categorical_accuracy_kernel<<<1,THDCNT,0,cuda_stream()>>>(
+        cnt,V,p,labels,dcorrect);
+    cudaStreamSynchronize(cuda_stream());
+    cudaMemcpy(&correct,dcorrect,sizeof(int),cudaMemcpyDeviceToHost);
+    cudaFree(dcorrect);
+
+    return correct;
+}
+
+
 static __global__ void mean_square_error_kernel(const float* y,
                                                 const float* yt,
                                                 float* error,
