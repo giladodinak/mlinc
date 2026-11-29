@@ -264,10 +264,12 @@ void lm_head_logits(LM* m, const fArr2D h, fArr2D logits, int cnt)
     int V = m->V;
     typedef float (*ArrV)[V];
     ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
+    nnmemcpy(logits,p,cnt * V * sizeof(float));
     ArrV z = (ArrV) logits;
+
     for (int t = 0; t < cnt; t++)
         for (int k = 0; k < V; k++)
-            z[t][k] = logf((p[t][k] > 1e-30f) ? p[t][k] : 1e-30f);
+            z[t][k] = logf((z[t][k] > 1e-30f) ? z[t][k] : 1e-30f);
 }
 
 void lm_head_set_dist(LM* m, int* dist_table, int dist_table_size)
