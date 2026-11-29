@@ -172,7 +172,7 @@ extern "C" void dLdy_cross_entropy_loss(const fArr2D yp_,
 static __global__ void dLdy_sparse_cross_entropy_loss_kernel(const float* yp,
                                                              const float* yt,
                                                              float* dy,
-                                                             int T, int K)
+                                                             int T, int K, float scale)
 {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     int n = T * K;
@@ -184,20 +184,20 @@ static __global__ void dLdy_sparse_cross_entropy_loss_kernel(const float* yp,
         if (y <= 0 || y >= K) /* PAD / out-of-range: unscored, zero grad */
             dy[i] = 0.0f;
         else
-            dy[i] = (yp[i] - ((k == y) ? 1.0f : 0.0f)) / T;
+            dy[i] = (yp[i] - ((k == y) ? 1.0f : 0.0f)) * scale;
     }
 }
 
 extern "C" void dLdy_sparse_cross_entropy_loss(const fArr2D yp_,
                                                const fArr2D yt_,
                                                fArr2D dy_,
-                                               int T, int K)
+                                               int T, int K, float scale)
 {
     int n = T * K;
     int blocks = (n + THDCNT - 1) / THDCNT;
 
     dLdy_sparse_cross_entropy_loss_kernel<<<blocks,THDCNT,0,cuda_stream()>>>(
-                       (const float*) yp_,(const float*) yt_,(float*) dy_,T,K);
+                       (const float*) yp_,(const float*) yt_,(float*) dy_,T,K,scale);
 }
 
 

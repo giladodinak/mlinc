@@ -64,7 +64,7 @@ void dLdy_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
  * with respect to the input scores (dL/dy), for sparse class labels.
  *
  * This function assumes yp is the output of a softmax activation.
- * The gradient simplifies to (yp - yt) / T, which is NOT the gradient
+ * The gradient simplifies to (yp - yt) * scale, which is NOT the gradient
  * of cross-entropy alone (-yt / yp), but the combined gradient of
  * softmax + cross-entropy.
  *
@@ -73,13 +73,14 @@ void dLdy_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
  * dy - gradient of the loss
  * T  - batch size
  * K  - vectors dimension
+ * scale - gradient scaling factor
  * Rows whose label is out of range (y <= 0 or y >= K) are left unscored with
  * a zero gradient row: index 0 is the reserved PAD class.
  */
 void dLdy_sparse_cross_entropy_loss(const fArr2D yp_/*[T][K]*/,
                                     const fArr2D yt_/*[T][1]*/,
                                     fArr2D dy_/*[T][K]*/,
-                                    int T, int K);
+                                    int T, int K, float scale);
 
 /* Calculates the gradient of the mean square error loss with respect to 
  * prediction (dL/dy) for a batch of predicted vector and one true vector.
