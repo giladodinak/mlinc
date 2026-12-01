@@ -68,14 +68,14 @@ static const char* usage =
 "                       -i list is used for training and validation runs on\n"
 "                       these files instead of a held-out fraction.\n"
 "  --valid-dir=<dir>    Location of the --valid-list files (default --data-dir)\n"
-"  --prompt=\"<prompt>\"  Seed prompt for text generation\n"
-"                       (default 'according to the')\n"
 "  --validation-frac=<f>  Fraction of files held out for validation when\n"
 "                         --valid-list is not given (default 0.01)\n"
+"  --prompt=\"<prompt>\"  Seed prompt for text generation (default: none)\n"
 "  --print-vocab        Print vocabulary and exit\n"
 "  --cores=<list>       Specify cores for openblas use (def. 0,2,4,6)\n"
 "  --answer-only        Score only tokens after the last <sep> in each\n"
 "                       <bos>..<eos> unit (needs --tokens=special).\n"
+"  --save-every=<N>     Save checkpoint every N epochs (default 10)\n"
 ;
 
 /* Parse a comma-separated --tokens list into VOCAB_* feature flags.
@@ -496,18 +496,19 @@ int main(int argc, char** argv)
     char* data_dir       = "data/news/data";
     char* valid_dir      = NULL; /* --valid-dir: dir for validation files   */
     char* valid_file     = NULL; /* --valid-list: separate validation list  */
-    char* prompt         = "according to the";
+    char* prompt         = NULL; /* --prompt; generate text after each epoch */
     int   print_vocab    = 0;
     int   tok_feat_flags = 0; /* VOCAB_SPECIAL|VOCAB_NUM|VOCAB_UNK from --tokens */
     int   reset_at_bos   = 0; /* 1 -> intra-document attention masking */
     int   shuffle_batch  = 0; /* 1 -> reshuffle packed units within a file   */
     char  head_type      = 's'; /* output head: (s)ampled or (d)ense softmax */
+    int   save_every     = 10;
     int   answer_only    = 0; /* 1 -> score only tokens after the last <sep> */
     char* blas_cores     = "0,2,4,6";
 
+    char optimizer       = 'a'; /* AdamW for the transformer stack */
     const int max_vocab  =    10000000; /* Can be represented in a float */
     const int max_file_words = 1000000;
-    char optimizer       = 'a'; /* AdamW for the transformer stack */
 
     VOCAB* vocab = NULL;
     LM* m = NULL;
@@ -551,10 +552,11 @@ int main(int argc, char** argv)
                 else if (!strncmp(optarg,"vocab-size=",11))      { if (m == NULL) vocab_size = atoi(optarg + 11); }
                 else if (!strncmp(optarg,"vocab-coverage=",15))  { if (m == NULL) vocab_coverage = atof(optarg + 15); }
                 else if (!strncmp(optarg,"tokens=",7))           { if (m == NULL) tok_feat_flags = parse_token_feats(optarg + 7); }
+                else if (!strncmp(optarg,"head=",5))             { if (m == NULL) head_type = (!strcmp(optarg + 5,"softmax")) ? 'd' : 's'; }
                 else if (!strncmp(optarg,"reset-at-bos",12))     reset_at_bos = 1;
                 else if (!strncmp(optarg,"shuffle-batch",13))    shuffle_batch = 1;
+                else if (!strncmp(optarg,"save-every=",11))      save_every=atoi(optarg + 11);
                 else if (!strncmp(optarg,"answer-only",11))      answer_only = 1;
-                else if (!strncmp(optarg,"head=",5))             { if (m == NULL) head_type = (!strcmp(optarg + 5,"softmax")) ? 'd' : 's'; }
                 else if (!strncmp(optarg,"data-dir=",9))         data_dir = optarg + 9;
                 else if (!strncmp(optarg,"valid-dir=",10))       valid_dir = optarg + 10;
                 else if (!strncmp(optarg,"valid-list=",11))      valid_file = optarg + 11;
@@ -574,6 +576,10 @@ int main(int argc, char** argv)
         }
     }
 
+    if (save_every < 1) {
+        fprintf(stderr,"lmtrain: invalid save-every: %d\n",save_every);
+        return -1;
+    }
     if (model_dim % heads != 0) {
         fprintf(stderr,"lmtrain: model_dim %d must be divisible by heads %d\n",
                 model_dim,heads);
@@ -755,20 +761,22 @@ int main(int argc, char** argv)
     int* score_mask = allocmem(1,max_file_words,int);
     const int BT = m->BT;
 
-    char prompt_buf[256];
     int max_prompt_tokens = 8;
     int prompt_tokens[max_prompt_tokens];
-    int prompt_token_count = vocab_tokenize(vocab,prompt,
+    int prompt_token_count = 0;
+    if (prompt != NULL) {
+        prompt_token_count = vocab_tokenize(vocab,prompt,
                                             prompt_tokens,max_prompt_tokens);
-    if (prompt_token_count <= 0) {
-        fprintf(stderr,"Seed prompt has no in-vocabulary tokens - exiting\n");
-        lm_free(m);
-        vocab_free(vocab);
-        free_text_file_list(file_list,num_files);
-        if (valid_own != NULL) free_text_file_list(valid_own,num_valid);
-        return 1;
+        if (prompt_token_count <= 0) {
+            fprintf(stderr,"Seed prompt has no in-vocabulary tokens - exiting\n");
+            lm_free(m);
+            vocab_free(vocab);
+            free_text_file_list(file_list,num_files);
+            if (valid_own != NULL) free_text_file_list(valid_own,num_valid);
+            return 1;
+        }
     }
-    (void) prompt_buf;
+    
     if (sample_frac < 1.0)
         printf("Training (sampling %d of %d training files each epoch)\n",
                (int) (sample_frac * num_train),num_train);
@@ -972,8 +980,8 @@ int main(int argc, char** argv)
                      &val_top1,&val_ppl);
         }
 
-        /* Per-epoch preview: continue the fixed --prompt. */
-        {
+        if (prompt_token_count > 0) {
+            /* Per-epoch preview: continue the fixed --prompt. */
             char output[1024];
             lm_generate(m,vocab->hmap,prompt_tokens,prompt_token_count,
                         20,output,sizeof(output),0.8,40,3.7,32);
@@ -985,7 +993,7 @@ int main(int argc, char** argv)
         fflush(stdout);
 
         learning_rate *= lr_decay;
-        {
+        if (epoch % save_every == 0) {
             st.optimizer     = optimizer;
             st.update_cnt    = update_cnt;
             st.epoch         = epoch; /* Number of epochs completed */
