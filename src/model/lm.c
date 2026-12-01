@@ -24,6 +24,7 @@
 typedef struct lmstat_s {
     iVec nn_pad_mask; /* Backend-resident copy of pad_mask [BT] */
     iVec nn_seg_mask; /* Backend-resident copy of seg_mask [BT] */
+    fArr2D nn_labels; /* Backend-resident copy of labels [BT]   */
 } LMSTAT;
 
 LM* lm_create(int vocab, int model_dim, int heads, int seq_len,
@@ -44,6 +45,7 @@ LM* lm_create(int vocab, int model_dim, int heads, int seq_len,
     LMSTAT* s = allocmem(1,1,LMSTAT);
     s->nn_pad_mask = (iVec) nnallocmem(m->BT,1,int);
     s->nn_seg_mask = (iVec) nnallocmem(m->BT,1,int);
+    s->nn_labels = nnallocmem(m->BT,1,float);
     m->devstat = s;
 
     /* Transformer stack, each wrapped in a LAYER */
@@ -130,6 +132,7 @@ void lm_free(LM* m)
         LMSTAT* s = (LMSTAT*) m->devstat;
         nnfreemem(s->nn_pad_mask);
         nnfreemem(s->nn_seg_mask);
+        nnfreemem(s->nn_labels);
         freemem(s);
     }
     freemem(m);
@@ -226,12 +229,14 @@ float lm_head_loss(LM* m, const fArr2D h, const fArr2D labels,
     typedef float (*ArrV)[V];
     ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
 
-    dLdy_sparse_cross_entropy_loss((fArr2D) p,labels,m->dhead_dy,cnt,V,1.0f);
-    float loss = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
+    LMSTAT* s = (LMSTAT*) m->devstat;
+    nnfltcpy(s->nn_labels,labels,cnt);
+    dLdy_sparse_cross_entropy_loss((fArr2D) p,s->nn_labels,m->dhead_dy,cnt,V,1.0f);
+    float loss = sparse_cross_entropy_loss((fArr2D) p,s->nn_labels,cnt,V);
 
     if (correct != NULL)
         *correct += sparse_categorical_accuracy(cnt,V,(const float*) p,
-                                                (const float*) labels);
+                                                (const float*) s->nn_labels);
     dense_backward(m->hlayer.dense,m->dhead_dy,h,m->dtop,cnt,m->N);
     return loss;
 }
@@ -245,10 +250,14 @@ float lm_head_eval(LM* m, const fArr2D h, const fArr2D labels,
     int V = m->V;
     typedef float (*ArrV)[V];
     ArrV p = (ArrV) dense_forward(m->hlayer.dense,h,cnt,m->N);
-    float nll = sparse_cross_entropy_loss((fArr2D) p,labels,cnt,V);
+
+    LMSTAT* s = (LMSTAT*) m->devstat;
+    nnfltcpy(s->nn_labels,labels,cnt);
+
+    float nll = sparse_cross_entropy_loss((fArr2D) p,s->nn_labels,cnt,V);
     if (correct != NULL)
         *correct += sparse_categorical_accuracy(cnt,V,(const float*) p,
-                                                (const float*) labels);
+                                                (const float*) s->nn_labels);
     return nll;
 }
 

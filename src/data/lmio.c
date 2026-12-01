@@ -6,11 +6,11 @@
  *   LM <header: dims + resumable training schedule + final flag>
  *   VOCAB <vocabulary + optional frequency and sampling tables>
  *   LMEMB <embedding weights>                (via lmembio)
- *   MODEL <N transformer layers + output>    (via modelio)
+ *   MODEL <N transformer layers + dense output, if present>
+ *   Separate sampled-softmax output, if present
  *
- * The transformer stack and the negative-sampling output are serialized
- * through modelio's write_model()/read_model() by wrapping them in a MODEL
- * (N transformer LAYERs of type 't' followed by one 'n' output LAYER).
+ * The dense output LAYER is included in the MODEL so modelio
+ * preserves its optimizer state in checkpoints.
  */
 #include <stdio.h>
 #include <string.h>
@@ -24,7 +24,6 @@
 #include "smsftmax.h"
 #include "smsftmaxio.h"
 #include "dense.h"
-#include "denseio.h"
 #include "transformer.h"
 #include "layer.h"
 #include "model.h"
@@ -35,6 +34,7 @@
 typedef struct lmstat_s {
     iVec nn_pad_mask; /* Backend-resident copy of pad_mask [BT] */
     iVec nn_seg_mask; /* Backend-resident copy of seg_mask [BT] */
+    fArr2D nn_labels; /* Backend-resident copy of labels [BT]   */
 } LMSTAT;
 
 /* Wrap the N transformer LAYERs and the output layer in a MODEL 
@@ -42,16 +42,19 @@ typedef struct lmstat_s {
  */
 static int write_lm_stack(const LM* m, int fin, const LMPARAM* st, FILE* fp)
 {
-    LAYER* layers = allocmem(1,m->N,LAYER);
+    int dense_output = (m->head_type == 'd');
+    LAYER* layers = allocmem(1,m->N + dense_output,LAYER);
     for (int i = 0; i < m->N; i++)
         layers[i] = m->tr[i];
+    if (dense_output)
+        layers[m->N] = m->hlayer;
 
     MODEL model;
     memset(&model,0,sizeof(model));
-    model.num_layers = m->N;
+    model.num_layers = m->N + dense_output;
     model.batch_size = m->B;
     model.input_dim  = m->E;
-    model.output_dim = m->E;
+    model.output_dim = dense_output ? m->V : m->E;
     model.target_dim = 1;
     model.normalize  = 0;
     model.loss_func  = 'n';
@@ -146,10 +149,7 @@ int write_lm(const LM* m, int final, const VOCAB* vocab,
     if (!write_lm_stack(m,final,st,fp))
         return 0;
 
-    int head_ok = (m->head_type == 'd')
-                ? write_dense(m->hlayer.dense,final,fp)
-                : write_smsftmax(m->head,fp);
-    if (!head_ok) {
+    if (m->head_type != 'd' && !write_smsftmax(m->head,fp)) {
         fprintf(stderr,"In write_lm: failed to write the head\n");
         return 0;
     }
@@ -178,7 +178,7 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
                      &learning_rate,&lr_decay,&num_epochs,&epoch,
                      &update_cnt,&lrng_seed,&sample_frac,&final,
                      &reset_at_bos,&shuffle_batch,&head_char);
-    if (cnt < 19 || cnt == EOF) {
+    if (cnt != 19) {
         fprintf(stderr,"In read_lm: failed to read the header\n");
         return NULL;
     }
@@ -212,16 +212,15 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
     }
 
     char head_type = (head_char == 'd') ? 'd' : 's';
-    SMSFTMAX* head  = NULL;
-    DENSE*    dhead = NULL;
-    if (head_type == 'd')
-        dhead = read_dense(fp);
-    else
+    int dense_output = (head_type == 'd');
+    SMSFTMAX* head = NULL;
+    int layout_ok = (Nread == N + dense_output);
+    if (layout_ok && dense_output)
+        layout_ok = (tr[N].type == 'd' && tr[N].dense != NULL);
+    if (layout_ok && !dense_output)
         head = read_smsftmax(fp);
-    if ((head_type == 'd' && dhead == NULL) ||
-        (head_type != 'd' && head == NULL)) {
-        fprintf(stderr,"In read_lm: failed to read the head\n");
-        /* free harvested transformer layers */
+    if (!layout_ok || (!dense_output && head == NULL)) {
+        fprintf(stderr,"In read_lm: failed to read the head or stack layout\n");
         for (int i = 0; i < Nread; i++)
             layer_free(&tr[i]);
         freemem(tr);
@@ -229,9 +228,6 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
         vocab_free(vocab);
         return NULL;
     }
-    if (Nread != N)
-        fprintf(stderr,"In read_lm: warning: header N %d != stack N %d\n",
-                N,Nread);
 
     LM* m = allocmem(1,1,LM);
     m->V = V; m->E = E; m->T = T; m->B = B; m->N = N;
@@ -242,9 +238,7 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
 
     /* Attach the output head read above (mirrors lm_create). */
     if (head_type == 'd') {
-        m->hlayer.type = 'd';
-        m->hlayer.dense = dhead;
-        layer_alloc_opt_state(&m->hlayer,optimizer);
+        m->hlayer = tr[N];
         m->dhead_dy = nnallocmem(m->BT,V,float);
         m->head = NULL;
         m->gHead = NULL;
@@ -270,6 +264,7 @@ LM* read_lm(FILE* fp, VOCAB** pvocab, LMPARAM* st)
     LMSTAT* ds = allocmem(1,1,LMSTAT);
     ds->nn_pad_mask = (iVec) nnallocmem(m->BT,1,int);
     ds->nn_seg_mask = (iVec) nnallocmem(m->BT,1,int);
+    ds->nn_labels = nnallocmem(m->BT,1,float);
     m->devstat = ds;
 
     /* Neutral segment ids (all equal) so segment masking is a no-op until,
