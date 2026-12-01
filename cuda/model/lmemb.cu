@@ -16,6 +16,10 @@
 typedef struct devstat_s {
     int* dids;   /* Device copy of current token ids [B*T] */
     int* drows;  /* Device copy of touched rows [B*T]      */
+    int* first;  /* First token position for each row [V]  */
+    int* next;   /* Next position of the same token [B*T] */
+    int* dfirst; /* Device copy of first [V]              */
+    int* dnext;  /* Device copy of next [B*T]             */
 } DEVSTAT;
 
 static __global__ void lmemb_forward_kernel(const int* ids,
@@ -32,31 +36,26 @@ static __global__ void lmemb_forward_kernel(const int* ids,
     }
 }
 
-static __global__ void clear_rows_kernel(float* gWx, const int* rows,
-                                         int nrows, int E)
+/* Each thread owns one gradient element and sums token contributions
+ * in increasing position order, matching the CPU accumulation order.
+ */
+static __global__ void lmemb_backward_kernel(const float* dy,
+                                             float* gWx,
+                                             const int* rows,
+                                             const int* first,
+                                             const int* next,
+                                             int nrows, int E, int tied)
 {
     int k = blockIdx.x * blockDim.x + threadIdx.x;
     int n = nrows * E;
     if (k < n) {
-        int r = k / E;
+        int id = rows[k / E];
         int e = k % E;
-        gWx[rows[r] * E + e] = 0.0f;
-    }
-}
-
-static __global__ void lmemb_backward_kernel(const float* dy,
-                                             const int* ids,
-                                             float* gWx,
-                                             int BT, int E, int padinx)
-{
-    int k = blockIdx.x * blockDim.x + threadIdx.x;
-    int n = BT * E;
-    if (k < n) {
-        int i = k / E;
-        int e = k % E;
-        int id = ids[i];
-        if (id != padinx)
-            atomicAdd(&gWx[id * E + e],dy[k]);
+        int p = id * E + e;
+        float sum = tied ? gWx[p] : 0.0f;
+        for (int i = first[id]; i >= 0; i = next[i])
+            sum += dy[i * E + e];
+        gWx[p] = sum;
     }
 }
 
@@ -139,6 +138,10 @@ void lmemb_init(LMEMB* l, int vocab_size, int batch_size, int training, int tied
     DEVSTAT* d = (DEVSTAT*) allocmem(1,1,DEVSTAT);
     d->dids = (int*) cuallocmem(l->BT,1,int);
     d->drows = training ? (int*) cuallocmem(l->BT,1,int) : NULL;
+    d->first = training ? (int*) allocmem(l->V,1,int) : NULL;
+    d->next = training ? (int*) allocmem(l->BT,1,int) : NULL;
+    d->dfirst = training ? (int*) cuallocmem(l->V,1,int) : NULL;
+    d->dnext = training ? (int*) cuallocmem(l->BT,1,int) : NULL;
     l->devstat = d;
 
     if (!tied) {
@@ -208,6 +211,10 @@ void lmemb_free(LMEMB* l)
         DEVSTAT* d = (DEVSTAT*) l->devstat;
         cufreemem(d->dids);
         cufreemem(d->drows);
+        freemem(d->first);
+        freemem(d->next);
+        cufreemem(d->dfirst);
+        cufreemem(d->dnext);
         freemem(d);
     }
 
@@ -255,7 +262,7 @@ fArr2D lmemb_forward(LMEMB* restrict l,
     return l->h;
 }
 
-/* Performs the token embedding backward pass: a per-token scatter-add.
+/* Performs the token embedding backward pass: an ordered per-row gather.
  *
  * Parameters:
  *   l   - Pointer to the embedding layer's data
@@ -267,7 +274,7 @@ fArr2D lmemb_forward(LMEMB* restrict l,
  * The token indices from the last lmemb_forward() are used. There is no
  * input gradient: this is the first layer of the model.
  *
- * Rows are zeroed on first touch only when this layer owns gWx (untied);
+ * Rows start from zero only when this layer owns gWx (untied);
  * when tied, the shared gWx is prepared by the output layer and this pass
  * only accumulates. A token index appearing at several positions accumulates.
  */
@@ -291,22 +298,34 @@ void lmemb_backward(LMEMB* restrict l,
         l->touched[l->ntouched++] = id;
     }
 
-    if (l->ntouched > 0) {
-        cudaMemcpy(d->drows,l->touched,l->ntouched * sizeof(int),
-                                                  cudaMemcpyHostToDevice);
+    if (l->ntouched == 0)
+        return;
 
-        if (!l->tied) {
-            int n = l->ntouched * l->E;
-            int blocks = (n + THDCNT - 1) / THDCNT;
-            clear_rows_kernel<<<blocks,THDCNT,0,cuda_stream()>>>(
-                                (float*)l->gWx,d->drows,l->ntouched,l->E);
-        }
+    /* Build position lists in reverse so each list is traversed in
+     * increasing token-position order. Only touched rows are accessed.
+     */
+    for (int r = 0; r < l->ntouched; r++)
+        d->first[l->touched[r]] = -1;
+    for (int i = l->BT - 1; i >= 0; i--) {
+        int id = ids[i];
+        if (id == l->padinx)
+            continue;
+        d->next[i] = d->first[id];
+        d->first[id] = i;
     }
 
-    int n = l->BT * l->E;
+    cudaMemcpy(d->drows,l->touched,l->ntouched * sizeof(int),
+                                                  cudaMemcpyHostToDevice);
+    cudaMemcpy(d->dfirst,d->first,l->V * sizeof(int),
+                                                  cudaMemcpyHostToDevice);
+    cudaMemcpy(d->dnext,d->next,l->BT * sizeof(int),
+                                                  cudaMemcpyHostToDevice);
+
+    int n = l->ntouched * l->E;
     int blocks = (n + THDCNT - 1) / THDCNT;
     lmemb_backward_kernel<<<blocks,THDCNT,0,cuda_stream()>>>(
-            (const float*)dy,d->dids,(float*)l->gWx,l->BT,l->E,l->padinx);
+            (const float*)dy,(float*)l->gWx,d->drows,d->dfirst,d->dnext,
+            l->ntouched,l->E,l->tied);
 }
 
 /* Applies one sparse SGD step to rows touched by lmemb_backward().
