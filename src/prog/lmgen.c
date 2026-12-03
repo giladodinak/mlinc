@@ -353,7 +353,7 @@ static int generate_and_print(LM* m, const VOCAB* vocab,
     }
     char* out = allocmem(1,out_size,char);
     int generated = lm_generate(m,vocab->hmap,seed,n,steps,out,out_size,
-                                temperature,top_k,repeat_penalty,repeat_window);
+                                temperature,top_k,repeat_penalty,repeat_window,NULL);
     if (generated < 0) {
         fprintf(stderr,"lmgen: generation failed\n");
         freemem(out);
@@ -442,9 +442,10 @@ static int test_generate(LM* m, const VOCAB* vocab, char** files, int nfiles,
                 skipped++;
                 continue;
             }
+            float reject_prob;
             int generated = lm_generate(m,vocab->hmap,fw + base,seedlen,
                                         limit,out,out_size,temperature,top_k,
-                                        repeat_penalty,repeat_window);
+                                        repeat_penalty,repeat_window,&reject_prob);
             if (generated < 0) {
                 skipped++;
                 fprintf(stderr,"lmgen: generation failed in %s\n",files[fi]);
@@ -462,6 +463,8 @@ static int test_generate(LM* m, const VOCAB* vocab, char** files, int nfiles,
             print_tokens(vocab,fw + last_sep + 1,ref_len);
             printf("\nExact match: %s%s\n",match ? "yes" : "no",
                    generated == limit ? " (generation limit reached)" : "");
+            if (reject_prob >= 0.0f)
+                printf("Reject probability: %.9g\n",reject_prob);
         }
     }
     printf("\nQA test: %lld example(s), %lld exact match(es), %.2f%%, "

@@ -376,8 +376,10 @@ static float kth_largest(float* a, int n, int k)
  * tokens remain available as left context through the MHA KV cache.
  *
  * Special tokens: tokens whose string starts with '<' (e.g. <bos>, <sep>,
- * input-only tokens such as <_aa>) are never generated, except <eos>.
- * Generating <eos> ends the sequence; <eos> is not written to buffer.
+ * input-only tokens such as <_aa>) are never generated, except <eos>
+ * and <reject>. Generating <eos> ends the sequence without writing it.
+ * <reject> is allowed only at the first generated position; it is written
+ * to buffer and ends generation immediately.
  *
  * Parameters:
  *   m           - Language model
@@ -394,6 +396,8 @@ static float kth_largest(float* a, int n, int k)
  *                 (<= 0 to disable)
  *   rep_penalty - Repetition penalty multiplier (<= 1 to disable)
  *   rep_win_len - Size of the recent-token ring buffer used by the penalty
+ *   reject_prob - Optional first-token probability of <reject>, before
+ *                 filtering or sampling adjustments; -1 if unavailable
  *
  * References:
  * [1] Hinton, Vinyals & Dean (2015), Distilling the Knowledge in a
@@ -419,8 +423,10 @@ int lm_generate(LM* m, HASHMAP* hmap,
                 const int* seed, int seedlen,
                 int steps, char *buffer, int buflen,
                 float temperature, int top_k,
-                float rep_penalty, int rep_win_len)
+                float rep_penalty, int rep_win_len, float* reject_prob)
 {
+    if (reject_prob != NULL)
+        *reject_prob = -1.0f;
     int T = m->T, K = m->V;
 
     if (seed == NULL || seedlen <= 0 || seedlen > T)
@@ -439,11 +445,12 @@ int lm_generate(LM* m, HASHMAP* hmap,
     int* recent = (rep_win_len > 0) ? allocmem(rep_win_len,1,int) : NULL;
     int nrecent = 0;
 
-    /* <eos> ends generation; other special tokens are never generated */
+    /* Allow <eos> and <reject>; exclude other special tokens */
     int eos = hashmap_str2inx(hmap,"<eos>",0);
-    unsigned char* excl = allocmem(K,1,unsigned char);
+    int reject = hashmap_str2inx(hmap,"<reject>",0);
+    unsigned char* excl = allocmem(K,1,unsigned char);  /* array of booleans */
     for (int k = 0; k < K; k++)
-        excl[k] = (k != eos && hashmap_inx2str(hmap,k)[0] == '<');
+        excl[k] = (k != eos && k != reject && hashmap_inx2str(hmap,k)[0] == '<');
 
     /* Switch to single-row processing and use the MHA KV cache */
     lm_use_cache(m,1);
@@ -468,6 +475,24 @@ int lm_generate(LM* m, HASHMAP* hmap,
          * attention, so these logits ARE the prompt's effect on the next token
          */
         lm_head_logits(m,(fArr2D) H,(fArr2D) logits,1);
+
+        /* Compute the first-token rejection probability before applying
+         * generation constraints
+         */
+        if (s == 0 && reject_prob != NULL && reject > 0 && reject < K) {
+            float mx = logits[1];
+            for (int k = 2; k < K; k++)
+                if (logits[k] > mx)
+                    mx = logits[k];
+            double sum = 0.0;
+            for (int k = 1; k < K; k++)
+                sum += exp((double) logits[k] - mx);
+            *reject_prob = (float) (exp((double) logits[reject] - mx) / sum);
+        }
+
+        /* Exclude rejection after the first generated position. */
+        if (s == 1 && reject > 0 && reject < K)
+            excl[reject] = 1;
 
         /* Mask special tokens that are never generated */
         for (int k = 1; k < K; k++)
@@ -591,6 +616,8 @@ int lm_generate(LM* m, HASHMAP* hmap,
         }
         bufpos += bufext;
         generated++;
+        if (reject > 0 && nxt == reject)
+            break; /* Rejection is a complete answer. */
 
         /* Record the outputted token in the repetition window so the
          * repetition penalty can down-weight it on later steps.

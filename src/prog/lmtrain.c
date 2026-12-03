@@ -984,7 +984,7 @@ int main(int argc, char** argv)
             /* Per-epoch preview: continue the fixed --prompt. */
             char output[1024];
             lm_generate(m,vocab->hmap,prompt_tokens,prompt_token_count,
-                        20,output,sizeof(output),0.8,40,3.7,32);
+                        20,output,sizeof(output),0.8,40,3.7,32,NULL);
             /* lm_generate returns the continuation only; print the prompt first */
             for (int i = 0; i < prompt_token_count; i++)
                 printf("%s%s",i ? " " : "",vocab_word(vocab,prompt_tokens[i]));
