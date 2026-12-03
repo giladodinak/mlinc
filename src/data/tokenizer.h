@@ -18,6 +18,9 @@
  *  - With TOK_NUMBER, digits are word characters, and '.' or ',' between
  *    two digits is part of the word: 42, 3.14, 1,000, 2nd, mp3 are single
  *    tokens. Otherwise digits are delimiters.
+ *  - Metadata starts with "<:" and ends at the first '>'. Spaces and
+ *    punctuation are allowed, but not newlines. Metadata is recognized
+ *    regardless of flags and is skipped by text_next_token.
  *  - Any other character is a delimiter.
  */
 
@@ -27,14 +30,16 @@
 #define TOK_TOLOWER(c) tolower((unsigned char) (c))
 
 /* Returns a pointer to the first character that can start a token, or NULL:
- * a letter; a digit if TOK_NUMBER is set; '<' if TOK_SPECIAL is set.
+ * a letter; a digit if TOK_NUMBER is set; '<' if TOK_SPECIAL is set,
+ * if followed by ':', or if it is the last character in the buffer
+ * and may start a metadata annotation continuing in the next buffer.
  */
 static inline char* token_start(char* s, int flags)
 {
     const int num = (flags & TOK_NUMBER);
     const int spc = (flags & TOK_SPECIAL);
     for (; *s != '\0'; s++) {
-        if (TOK_ISALPHA(*s) || (num && TOK_ISDIGIT(*s)) || (spc && *s == '<'))
+        if (TOK_ISALPHA(*s) || (num && TOK_ISDIGIT(*s)) || (*s == '<' && (spc || s[1] == ':' || s[1] == '\0')))
             return s;
     }
     return NULL;
@@ -44,6 +49,8 @@ static inline char* token_start(char* s, int flags)
  *   word    - letters and apostrophes; with TOK_NUMBER also digits, and
  *             single '.' or ',' between digits (2nd, mp3, 3.14, 1,000)
  *   special - '<', one or more letters/digits/'_', '>'
+ *   metadata - '<:', any characters up to '>', newline or end of buffer.
+ *              Includes the closing '>' if present.
  * Returns s if s does not start a valid special token. A token that may
  * continue past the end of the buffer ends at the terminating '\0'.
  */
@@ -51,6 +58,13 @@ static inline char* token_end(char* s, int flags)
 {
     char* e = s;
     if (*s == '<') {
+        if (s[1] == ':') {
+            for (e = s + 2; *e != '\0' && *e != '>' &&
+                 *e != '\n' && *e != '\r'; e++);
+            return *e == '>' ? e + 1 : e;
+        }
+        if (!(flags & TOK_SPECIAL))
+            return s[1] == '\0' ? s + 1 : s;
         for (e++; TOK_ISALNUM(*e) || *e == '_'; e++);
         if (*e == '>' && e > s + 1)
             return e + 1;
@@ -99,7 +113,7 @@ static inline int token_is_special(const char* token)
  * Returns:
  *   Position past the token in str; NULL when there are no more tokens.
  *   Writes the token into token buffer (null terminated).
- *   Tokens longer than tlen - 1 are skipped.
+ *   Metadata and tokens longer than tlen - 1 are skipped.
  */
 const char* text_next_token(const char* str, int flags, char* token, int tlen);
 

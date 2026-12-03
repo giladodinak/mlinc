@@ -39,6 +39,9 @@ typedef struct wrdcnt_s {
  *
  * Notes:
  *  - Tokens are formed by the rules in tokenizer.h.
+ *  - Metadata (<: ... >) is skipped regardless of flags and length,
+ *    before vocabulary lookup, counting, or token insertion. An unclosed
+ *    annotation is skipped through the end of its line or file.
  */
 int process_text_file(const char* file_name,
                       const char* file_dir,

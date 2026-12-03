@@ -36,6 +36,9 @@
  *
  * Notes:
  *  - Tokens are formed by the rules in tokenizer.h.
+ *  - Metadata (<: ... >) is skipped regardless of flags and length,
+ *    before vocabulary lookup, counting, or token insertion. An unclosed
+ *    annotation is skipped through the end of its line or file.
  *  - When OOV word is encountered, if <unk> exists in the vocabulary, then
  *    the unknown word is replaced with <unk>.
  */
@@ -79,12 +82,25 @@ int process_text_file(const char* file_name,
     int file_word_cnt = 0; /* Number of words in the file */
     char token[max_word_len + 1]; /* Lowercased copy of current token      */
     int skip = 0; /* Set when an over-long token continues past the buffer */
+    int skip_meta = 0; /* Metadata continues past the read buffer */
     int unk_inx = -2; /* Set to <unk> id if one exists, otherwise to -1    */
     for (int cnt, off = 0;;) {
         cnt = fread(buffer + off,1,sizeof(buffer) - off - 1,fp) + off;
         buffer[cnt] = '\0';
         off = 0;
-        char* w = token_start(buffer,flags);
+        char* start = buffer;
+        if (skip_meta) { /* Skip continuation of metadata */
+            start += strcspn(start,">\r\n");
+            if (*start == '\0') {
+                if (feof(fp))
+                    break;
+                continue;
+            }
+            if (*start == '>')
+                start++;
+            skip_meta = 0;
+        }
+        char* w = token_start(start,flags);
         if (skip && w == buffer && *w != '<') { /* Skip rest of the token */
             char* e = token_end(w,flags);
             skip = (e == buffer + cnt); /* Still continues past buffer */
@@ -94,6 +110,14 @@ int process_text_file(const char* file_name,
             skip = 0;
         while (w != NULL) {
             char* e = token_end(w,flags);
+            if (*w == '<' && w[1] == ':') {
+                if (*e == '\0' && !feof(fp) && e[-1] != '>') {
+                    skip_meta = 1;
+                    break;
+                }
+                w = token_start(e,flags);
+                continue;
+            }
             if (e == w) { /* '<' not starting a special token: skip it  */
                 w = token_start(w + 1,flags);
                 continue;
